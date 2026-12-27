@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"path/filepath"
@@ -15,8 +17,11 @@ import (
 )
 
 // RunDirectBackup implements `reel direct_backup` (camera → HD, skipping laptop).
-func RunDirectBackup(args []string) error {
+func RunDirectBackup(args []string) error { return runDirectBackup(context.Background(), args) }
+
+func runDirectBackup(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("direct_backup", flag.ContinueOnError)
+	resume := fs.Bool("resume", false, "keep and resume verified partials")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -106,7 +111,7 @@ func RunDirectBackup(args []string) error {
 			if existing.CameraPath != "" && filepath.Clean(existing.CameraPath) != filepath.Clean(f.FullPath) {
 				return fmt.Errorf("recording path conflicts with existing identity: %s", f.FullPath)
 			}
-			ok, err := validatedBackup(cfg, hdIdentity, f.FullPath, existing)
+			ok, err := validatedBackup(ctx, cfg, hdIdentity, f.FullPath, existing)
 			if err != nil {
 				return err
 			}
@@ -125,26 +130,50 @@ func RunDirectBackup(args []string) error {
 	}
 
 	hdDir := hdManaged(cfg)
+	options := transfer.Options{ReceiptDir: cfgDir, SourceUUID: cameraIdentity.UUID, DestinationUUID: hdIdentity.UUID, Resume: *resume, Validate: func() error {
+		if err := checkVolume(cameraIdentity); err != nil {
+			return err
+		}
+		return checkVolume(hdIdentity)
+	}}
 
-	for _, f := range toBackup {
-		if err := transfer.Preflight(f.FullPath, filepath.Join(hdDir, f.BaseName+"."+f.Ext), canonicalHash(st, f)); err != nil {
+	for i, f := range toBackup {
+		display.Progress("Preflight [%d/%d] %s.%s", i+1, len(toBackup), f.BaseName, f.Ext)
+		if err := transfer.PreflightContext(ctx, f.FullPath, filepath.Join(hdDir, f.BaseName+"."+f.Ext), canonicalHash(st, f)); err != nil {
 			return err
 		}
 	}
+	display.ClearProgress()
 	var totalBytes int64
 	for _, f := range toBackup {
 		totalBytes += f.Size
 	}
-	if err := transfer.PreflightSpace(hdDir, totalBytes); err != nil {
+	needed := totalBytes
+	if *resume {
+		needed = 0
+		for _, f := range toBackup {
+			n, err := options.Remaining(f.FullPath, filepath.Join(hdDir, f.BaseName+"."+f.Ext), f.Size)
+			if err != nil {
+				return err
+			}
+			needed += n
+		}
+	}
+	if err := transfer.PreflightSpace(hdDir, needed); err != nil {
 		return err
 	}
 
 	display.Info("Direct backup of %d files (%s) to %s", len(toBackup), display.Bytes(totalBytes), hdDir)
 
 	var backed, failed int
+	var interrupted error
 	aborted := false
 	remaining := 0
 	for i, f := range toBackup {
+		if ctx.Err() != nil {
+			interrupted = ctx.Err()
+			break
+		}
 		filename := f.BaseName + "." + f.Ext
 		display.Progress("[%d/%d] %s", i+1, len(toBackup), filename)
 
@@ -154,13 +183,12 @@ func RunDirectBackup(args []string) error {
 		if err := checkVolume(cameraIdentity); err != nil {
 			return err
 		}
-		result, err := transfer.CopyChecked(f.FullPath, hdDir, filename, f.RecordedAt, canonicalHash(st, f), func() error {
-			if err := checkVolume(cameraIdentity); err != nil {
-				return err
-			}
-			return checkVolume(hdIdentity)
-		})
+		result, err := options.Copy(ctx, f.FullPath, hdDir, filename, f.RecordedAt, canonicalHash(st, f))
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				interrupted = err
+				break
+			}
 			if abort := handleTransferError(err, filename, filepath.Dir(f.FullPath), hdDir); abort {
 				failed++
 				aborted = true
@@ -199,11 +227,20 @@ func RunDirectBackup(args []string) error {
 			return fmt.Errorf("stopped: %d committed, 1 published without state, %d not attempted; save %s: %w", backed, len(toBackup)-i-1, filename, err)
 		}
 		backed++
+		if err := result.Commit(); err != nil {
+			display.Warn("Verified %s; could not retire transfer records: %v", filename, err)
+		}
 	}
 	display.ClearProgress()
-
-	if e := mirrorStateToHD(cfg, st); e != nil {
-		return e
+	mirrorErr := mirrorStateToHD(cfg, st)
+	if interrupted == nil && !aborted {
+		interrupted = ctx.Err()
+	}
+	if interrupted != nil {
+		return errors.Join(fmt.Errorf("%w; %d backed up, %d remaining", interrupted, backed, len(toBackup)-backed), mirrorErr)
+	}
+	if mirrorErr != nil {
+		return mirrorErr
 	}
 
 	if aborted {

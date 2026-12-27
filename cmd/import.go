@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,7 +19,9 @@ import (
 )
 
 // RunImport implements `reel import`.
-func RunImport(args []string) error {
+func RunImport(args []string) error { return runImport(context.Background(), args) }
+
+func runImport(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -106,7 +109,7 @@ func RunImport(args []string) error {
 			if existing.CameraPath != "" && filepath.Clean(existing.CameraPath) != filepath.Clean(f.FullPath) {
 				return fmt.Errorf("recording path conflicts with existing identity: %s", f.FullPath)
 			}
-			ok, err := validatedCopy(f.FullPath, existing.LaptopPath, existing.SHA256)
+			ok, err := validatedCopy(ctx, f.FullPath, existing.LaptopPath, existing.SHA256)
 			if err != nil {
 				return err
 			}
@@ -133,9 +136,10 @@ func RunImport(args []string) error {
 	}
 	folderName := minTime.UTC().Format("2006-01-02_150405")
 	destDir := filepath.Join(cfg.LaptopDir, folderName)
+	options := transfer.Options{ReceiptDir: cfgDir, SourceUUID: cameraIdentity.UUID, Validate: func() error { return checkVolume(cameraIdentity) }}
 
 	for _, f := range toImport {
-		if err := transfer.Preflight(f.FullPath, filepath.Join(destDir, f.BaseName+"."+f.Ext), canonicalHash(st, f)); err != nil {
+		if err := transfer.PreflightContext(ctx, f.FullPath, filepath.Join(destDir, f.BaseName+"."+f.Ext), canonicalHash(st, f)); err != nil {
 			return err
 		}
 	}
@@ -150,17 +154,26 @@ func RunImport(args []string) error {
 	display.Info("Importing %d files (%s) to %s", len(toImport), display.Bytes(totalBytes), destDir)
 
 	var imported, failed int
+	var interrupted error
 	aborted := false
 	remaining := 0
 	for i, f := range toImport {
+		if ctx.Err() != nil {
+			interrupted = ctx.Err()
+			break
+		}
 		filename := f.BaseName + "." + f.Ext
 		display.Progress("[%d/%d] %s", i+1, len(toImport), filename)
 
 		if err := checkVolume(cameraIdentity); err != nil {
 			return err
 		}
-		result, err := transfer.CopyChecked(f.FullPath, destDir, filename, f.RecordedAt, canonicalHash(st, f), func() error { return checkVolume(cameraIdentity) })
+		result, err := options.Copy(ctx, f.FullPath, destDir, filename, f.RecordedAt, canonicalHash(st, f))
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				interrupted = err
+				break
+			}
 			if abort := handleTransferError(err, filename, filepath.Dir(f.FullPath), destDir); abort {
 				failed++
 				aborted = true
@@ -196,11 +209,20 @@ func RunImport(args []string) error {
 			return fmt.Errorf("stopped: %d committed, 1 published without state, %d not attempted; save %s: %w", imported, len(toImport)-i-1, filename, err)
 		}
 		imported++
+		if err := result.Commit(); err != nil {
+			display.Warn("Verified %s; could not retire transfer records: %v", filename, err)
+		}
 	}
 	display.ClearProgress()
-
-	if err := mirrorStateIfHDConnected(cfg, st); err != nil {
-		return err
+	mirrorErr := mirrorStateIfHDConnected(cfg, st)
+	if interrupted == nil && !aborted {
+		interrupted = ctx.Err()
+	}
+	if interrupted != nil {
+		return errors.Join(fmt.Errorf("%w; %d imported, %d remaining", interrupted, imported, len(toImport)-imported), mirrorErr)
+	}
+	if mirrorErr != nil {
+		return mirrorErr
 	}
 
 	if aborted {

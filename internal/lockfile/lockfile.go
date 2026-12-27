@@ -75,3 +75,17 @@ func (l *Lock) Release() error {
 	}
 	return closeErr
 }
+
+// TryExisting takes a nonblocking exclusive lock without creating anything.
+// A missing lock is not permission to modify an archive.
+func TryExisting(path string) (*Lock, error) {
+	f, err := safefs.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("cannot lock %s (another Reel operation may be running): %w", path, err)
+	}
+	return &Lock{path: path, f: f}, nil
+}

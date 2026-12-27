@@ -34,6 +34,7 @@ LRF preview to be cleared too. Unbacked WAV audio stays on the card.
 | `reel import` | Camera → laptop |
 | `reel backup` | Laptop → external HD |
 | `reel direct_backup` | Camera → HD (skip laptop) |
+| `reel cleanup` | Preview redundant transfer files in the archive and laptop import folders |
 | `reel verify` | Re-hash HD files, refresh verification timestamp |
 | `reel clean` | Move camera files into recovery after independent backup verification |
 | `reel restore --journal PATH` | Restore a camera recovery entry without overwriting |
@@ -43,6 +44,8 @@ LRF preview to be cleared too. Unbacked WAV audio stays on the card.
 
 | Command | Flags |
 |---|---|
+| `direct_backup` | `--resume` retains partials on cancellation and resumes matching stages |
+| `cleanup` | `--apply` rechecks and removes eligible partials and transfer records |
 | `clean` | `--dry-run`; `--force-stale` bypasses only the seven-day verification age check |
 | `verify` | `--bind-legacy` binds verified backup records to the selected drive; `--scope hd` is the only supported scope |
 | `restore` | `--journal /absolute/path/to/recovery.json` is required |
@@ -190,16 +193,55 @@ Removing a completed laptop copy does not block later backups: Reel checks that
 the recorded archive still matches its canonical hash, size, and selected volume.
 An unavailable or conflicting archive still stops the batch.
 
-Interrupted `.reel-stage-*` media and `.reel-transfer-*` intents remain in place.
-Legacy `.tmp` files are never swept. No automatic recovery cleanup occurs.
-After fixing an operational failure, rerun the transfer command: completed copies
-are checked and remaining files are retried. Retained partials are not automatically
-resumed or removed. If media was published before a state write failed, the retry
-can reuse the matching destination and record the completed copy.
+### Interrupting and resuming transfers
 
-Exit codes: `0` means completed work or a legitimate empty selection; `1` means an
-operational failure, partial failure, or cancellation; `2` means invalid arguments or
-configuration. Transfer retries repair the state mirror even when there is no media
+For large camera files, start with `reel direct_backup --resume`. Press Ctrl+C
+to pause, wait for the command to exit before ejecting either drive, and run
+the same command to continue. Keep the same camera path, drive, and local Reel
+configuration directory. Reel checks the full source hash and compares every
+saved byte with the source before appending the missing suffix. A complete
+stage can go straight to verification. The normal staged and final SHA-256
+checks still run. This saves writes, but preflight and source reads can take time.
+Conflicting bytes or multiple eligible stages stop the transfer.
+
+Without `--resume`, Ctrl+C or SIGTERM during `import`, `backup`, or
+`direct_backup` discards only the current run's incomplete stage when Reel
+can still confirm the source, destination and file identities. A complete
+stage awaiting publication stays in place. If publication already started,
+Reel finishes verification and local state recording and attempts to mirror
+committed work before exiting. An in-flight disk operation can delay exit.
+
+A crash, unplug or I/O error may leave a hidden `.reel-stage-*` file and a
+`.reel-transfer-*` journal. Normal retries start fresh for unfinished files.
+Completed files are verified and skipped. If saving state failed after
+publication, a retry can reuse the matching destination and repair tracking.
+Successful new copies retire their journals after local state is saved.
+
+### Reclaiming space from interrupted copies
+
+```bash
+reel cleanup          # Read-only preview
+reel cleanup --apply  # Recheck and permanently remove eligible artifacts
+```
+
+Use this after transfers exit. Both modes require exclusive access and inspect
+the configured archive (when mounted) and dated laptop import folders.
+Cleanup never removes camera files, published videos, tracking rows, or
+`.reel-trash` recovery data. It also leaves legacy `.tmp` files alone.
+
+Each new journal has a matching private receipt in `~/.config/reel/`.
+Cleanup and resume require matching v2 records, paths and file identities.
+Earlier versions' partials and records without a matching receipt are retained.
+Reel checks the SHA-256 and size of the original or a committed destination,
+then verifies the stage matches its prefix. A full stage is preserved unless
+a separately committed destination verifies. Connect the original camera if
+a partial has no other verified copy. Preview and apply repeat the verification
+independently, which can take time. Applying cleanup discards resumable bytes.
+If interrupted, rerun the preview. Inspect any `.reel-removing-*` files manually.
+
+Exit code `0` means completed work or an empty selection. Operational failures
+return `1`, invalid arguments or configuration return `2`, and a handled transfer
+interrupt returns `130`. Transfer retries repair the state mirror even when there is no media
 to copy, including when the camera has been disconnected or emptied. A failed mirror
 write on a connected drive returns an error. Plain import can work with the optional
 backup drive disconnected.

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"github.com/pspenano/reel/internal/camera"
@@ -51,8 +52,8 @@ func canonicalHash(st *state.Store, f camera.File) string {
 	return r.SHA256
 }
 
-func validatedCopy(src, dst, canonical string) (bool, error) {
-	h, _, err := transfer.HashFile(src)
+func validatedCopy(ctx context.Context, src, dst, canonical string) (bool, error) {
+	h, _, err := transfer.HashFileContext(ctx, src)
 	if err != nil {
 		return false, err
 	}
@@ -62,7 +63,7 @@ func validatedCopy(src, dst, canonical string) (bool, error) {
 	if dst == "" {
 		return false, nil
 	}
-	h, _, err = transfer.HashFile(dst)
+	h, _, err = transfer.HashFileContext(ctx, dst)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -88,11 +89,11 @@ func validatedCopy(src, dst, canonical string) (bool, error) {
 
 // A canonical copy only satisfies a backup request on the selected archive.
 // Refuse old-drive history rather than silently rebinding the single HD record.
-func validatedBackup(cfg *config.Config, id volume.Identity, src string, row *state.Row) (bool, error) {
+func validatedBackup(ctx context.Context, cfg *config.Config, id volume.Identity, src string, row *state.Row) (bool, error) {
 	if err := validateBackupIdentity(cfg, id, row); err != nil {
 		return false, err
 	}
-	ok, err := validatedCopy(src, row.HDPath, row.SHA256)
+	ok, err := validatedCopy(ctx, src, row.HDPath, row.SHA256)
 	if err != nil {
 		return false, err
 	}
@@ -104,14 +105,14 @@ func validatedBackup(cfg *config.Config, id volume.Identity, src string, row *st
 
 // A removed laptop copy does not invalidate a complete archive. Its recorded
 // identity and bytes still have to pass all checks before other backups proceed.
-func validateBackupWithoutSource(cfg *config.Config, id volume.Identity, row *state.Row) error {
+func validateBackupWithoutSource(ctx context.Context, cfg *config.Config, id volume.Identity, row *state.Row) error {
 	if err := validateBackupIdentity(cfg, id, row); err != nil {
 		return err
 	}
 	if row.HDPath == "" || row.SHA256 == "" {
 		return fmt.Errorf("no canonical archive copy is recorded")
 	}
-	hash, size, err := transfer.HashFile(row.HDPath)
+	hash, size, err := transfer.HashFileContext(ctx, row.HDPath)
 	if err != nil {
 		return fmt.Errorf("verify archive %s: %w", row.HDPath, err)
 	}

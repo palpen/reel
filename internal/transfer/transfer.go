@@ -2,9 +2,9 @@
 package transfer
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/pspenano/reel/internal/fault"
@@ -28,10 +28,12 @@ type Result struct {
 	DestPath string
 	SHA256   string
 	Bytes    int64
+	journal  intent
+	options  Options
 }
 
 // Copy copies src to destDir/<filename>, computing SHA-256 during the copy.
-// The file is written to a .tmp path, fsynced, then renamed atomically.
+// The file is written to a unique staging path, fsynced, then renamed atomically.
 // The destination mtime is set to recordedAt.
 // If expectedSHA256 is non-empty, the computed hash is compared and an error returned on mismatch.
 func Copy(src, destDir, filename string, recordedAt time.Time, expectedSHA256 string) (*Result, error) {
@@ -40,10 +42,15 @@ func Copy(src, destDir, filename string, recordedAt time.Time, expectedSHA256 st
 
 // CopyChecked revalidates command-owned volume identities across publication.
 func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSHA256 string, validate func() error) (*Result, error) {
-	if validate != nil {
-		if err := validate(); err != nil {
-			return nil, err
-		}
+	return (Options{Validate: validate}).Copy(context.Background(), src, destDir, filename, recordedAt, expectedSHA256)
+}
+
+func (o Options) Copy(ctx context.Context, src, destDir, filename string, recordedAt time.Time, expectedSHA256 string) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := o.check(); err != nil {
+		return nil, err
 	}
 	if err := safefs.Name(filename); err != nil {
 		return nil, err
@@ -67,7 +74,7 @@ func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSH
 		return nil, err
 	}
 	defer lk.Release()
-	computed, n, err := hashHandle(in)
+	computed, n, err := hashHandle(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -86,22 +93,20 @@ func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSH
 		if os.SameFile(before, info) {
 			return nil, fmt.Errorf("source/destination alias: %s", dest)
 		}
-		h, size, e := hashHandle(existing)
+		h, size, e := hashHandle(ctx, existing)
 		if e != nil {
 			return nil, e
 		}
 		if h != computed || size != n {
 			return nil, fmt.Errorf("destination collision: %s", dest)
 		}
-		if err = stable(in, before, computed); err != nil {
+		if err = stable(ctx, in, before, computed); err != nil {
 			return nil, err
 		}
-		if validate != nil {
-			if err = validate(); err != nil {
-				return nil, err
-			}
+		if err = o.check(); err != nil {
+			return nil, err
 		}
-		if err = checkDestination(dir, filename, info, computed); err != nil {
+		if err = checkDestination(ctx, dir, filename, info, computed); err != nil {
 			return nil, err
 		}
 		return result, nil
@@ -109,51 +114,22 @@ func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSH
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("destination conflict: %w", err)
 	}
-	if err = checkFreeSpace(src, destDir); err != nil {
-		return nil, err
-	}
-	if err = fault.Check("stage-create"); err != nil {
-		return nil, err
-	}
-	if err = safefs.CheckExclusive(dir); err != nil {
-		return nil, err
-	}
-	out, err := safefs.Fresh(dir, ".reel-stage-")
+	out, j, offset, err := o.prepare(ctx, dir, in, result)
 	if err != nil {
 		return nil, err
 	}
 	defer out.Close()
-	// Intent precedes copying. Staging and intent are deliberately retained on failure.
-	if err = fault.Check("transfer-intent"); err != nil {
+	if _, err = in.Seek(offset, io.SeekStart); err != nil {
 		return nil, err
 	}
-	journal, err := safefs.Fresh(dir, ".reel-transfer-")
-	if err != nil {
-		return nil, err
+	copied, err := io.CopyBuffer(faultWriter{out}, interruptible{ctx, in}, make([]byte, bufSize))
+	if errors.Is(err, context.Canceled) {
+		return nil, o.cancelCopy(dir, in, out, before, j, offset+copied)
 	}
-	data, _ := json.Marshal(map[string]any{"version": 1, "source": src, "destination": dest, "stage": out.Name(), "sha256": computed, "size": n})
-	if _, err = journal.Write(append(data, '\n')); err != nil {
-		journal.Close()
-		return nil, err
-	}
-	if err = journal.Sync(); err != nil {
-		journal.Close()
-		return nil, err
-	}
-	if err = journal.Close(); err != nil {
-		return nil, err
-	}
-	if err = dir.Sync(); err != nil {
-		return nil, err
-	}
-	if _, err = in.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	copied, err := io.CopyBuffer(faultWriter{out}, in, make([]byte, bufSize))
 	if err != nil {
 		return nil, fmt.Errorf("partial retained at %s: %w", out.Name(), err)
 	}
-	if copied != n {
+	if copied+offset != n {
 		return nil, fmt.Errorf("source size changed; stage retained at %s", out.Name())
 	}
 	if !recordedAt.IsZero() {
@@ -178,19 +154,19 @@ func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSH
 	if err = out.Close(); err != nil {
 		return nil, err
 	}
-	staged, err := safefs.OpenAt(dir, filepath.Base(out.Name()), unix.O_RDONLY, 0)
+	staged, err := j.openStage(dir, unix.O_RDONLY)
 	if err != nil {
 		return nil, err
 	}
 	defer staged.Close()
-	h, size, err := hashHandle(staged)
+	h, size, err := hashHandle(ctx, staged)
 	if err != nil {
 		return nil, err
 	}
 	if h != computed || size != n {
 		return nil, fmt.Errorf("staged destination verification failed: %s", out.Name())
 	}
-	if err = stable(in, before, computed); err != nil {
+	if err = stable(ctx, in, before, computed); err != nil {
 		return nil, err
 	}
 	if err = safefs.CheckDir(dir); err != nil {
@@ -199,11 +175,17 @@ func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSH
 	if err = fault.Check("publication"); err != nil {
 		return nil, err
 	}
-	if validate != nil {
-		if err = validate(); err != nil {
-			return nil, err
-		}
+	if err = o.check(); err != nil {
+		return nil, err
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w; complete stage retained at %s", err, out.Name())
+	}
+	if err = safefs.CheckNamed(staged, stageInfo); err != nil {
+		return nil, err
+	}
+	// Finish verification and the caller's state commit once published.
+	ctx = context.WithoutCancel(ctx)
 	if err = safefs.RenameExclusive(dir, filepath.Base(out.Name()), dir, filename); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			winner, e := safefs.OpenAt(dir, filename, unix.O_RDONLY, 0)
@@ -215,21 +197,19 @@ func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSH
 				winner.Close()
 				return nil, e
 			}
-			h, size, e := hashHandle(winner)
+			h, size, e := hashHandle(ctx, winner)
 			winner.Close()
 			if e != nil {
 				return nil, e
 			}
 			if h == computed && size == n {
-				if e = stable(in, before, computed); e != nil {
+				if e = stable(ctx, in, before, computed); e != nil {
 					return nil, e
 				}
-				if validate != nil {
-					if e = validate(); e != nil {
-						return nil, e
-					}
+				if e = o.check(); e != nil {
+					return nil, e
 				}
-				if e = checkDestination(dir, filename, info, computed); e != nil {
+				if e = checkDestination(ctx, dir, filename, info, computed); e != nil {
 					return nil, e
 				}
 				return result, nil
@@ -255,20 +235,19 @@ func CopyChecked(src, destDir, filename string, recordedAt time.Time, expectedSH
 	if err = safefs.CheckDir(dir); err != nil {
 		return nil, err
 	}
-	if validate != nil {
-		if err = validate(); err != nil {
-			return nil, err
-		}
-	}
-	if err = checkDestination(dir, filename, info, computed); err != nil {
+	if err = o.check(); err != nil {
 		return nil, err
 	}
+	if err = checkDestination(ctx, dir, filename, info, computed); err != nil {
+		return nil, err
+	}
+	result.options, result.journal = o, j
 	return result, nil
 }
 
 // The returned pathname must still name the file we verified, even when no
 // rename was needed. Volume checks alone cannot detect same-volume substitution.
-func checkDestination(dir *os.File, name string, before os.FileInfo, expected string) error {
+func checkDestination(ctx context.Context, dir *os.File, name string, before os.FileInfo, expected string) error {
 	if err := safefs.CheckDir(dir); err != nil {
 		return err
 	}
@@ -277,7 +256,7 @@ func checkDestination(dir *os.File, name string, before os.FileInfo, expected st
 		return err
 	}
 	defer current.Close()
-	if err := stable(current, before, expected); err != nil {
+	if err := stable(ctx, current, before, expected); err != nil {
 		return err
 	}
 	// Hashing can be slow: also detect replacement of the directory entry while
@@ -297,7 +276,7 @@ func checkDestination(dir *os.File, name string, before os.FileInfo, expected st
 	return safefs.CheckDir(dir)
 }
 
-func hashHandle(f *os.File) (string, int64, error) {
+func hashHandle(ctx context.Context, f *os.File) (string, int64, error) {
 	before, err := f.Stat()
 	if err != nil {
 		return "", 0, err
@@ -306,7 +285,7 @@ func hashHandle(f *os.File) (string, int64, error) {
 		return "", 0, err
 	}
 	h := sha256.New()
-	n, err := io.CopyBuffer(h, f, make([]byte, bufSize))
+	n, err := io.CopyBuffer(h, interruptible{ctx, f}, make([]byte, bufSize))
 	if err != nil {
 		return "", n, err
 	}
@@ -319,7 +298,7 @@ func hashHandle(f *os.File) (string, int64, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
-func stable(f *os.File, before os.FileInfo, expected string) error {
+func stable(ctx context.Context, f *os.File, before os.FileInfo, expected string) error {
 	after, err := f.Stat()
 	if err != nil {
 		return err
@@ -327,7 +306,7 @@ func stable(f *os.File, before os.FileInfo, expected string) error {
 	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return fmt.Errorf("file changed: %s", f.Name())
 	}
-	h, _, err := hashHandle(f)
+	h, _, err := hashHandle(ctx, f)
 	if err != nil {
 		return err
 	}
@@ -339,21 +318,16 @@ func stable(f *os.File, before os.FileInfo, expected string) error {
 
 // HashFile independently hashes a regular file without following path aliases.
 func HashFile(path string) (string, int64, error) {
+	return HashFileContext(context.Background(), path)
+}
+
+func HashFileContext(ctx context.Context, path string) (string, int64, error) {
 	f, err := safefs.Open(path)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
-	return hashHandle(f)
-}
-
-// checkFreeSpace verifies that destDir has enough free space to hold srcFile.
-func checkFreeSpace(srcPath, destDir string) error {
-	info, err := os.Stat(srcPath)
-	if err != nil {
-		return fmt.Errorf("stat src: %w", err)
-	}
-	return PreflightSpace(destDir, info.Size())
+	return hashHandle(ctx, f)
 }
 
 // FreeBytes returns the available bytes on the filesystem containing dir.
@@ -402,14 +376,18 @@ func SweepOrphanTmps(root string) ([]string, error) {
 
 // Preflight rejects destination conflicts before the batch publishes any files.
 func Preflight(src, dest, expected string) error {
-	h, n, err := HashFile(src)
+	return PreflightContext(context.Background(), src, dest, expected)
+}
+
+func PreflightContext(ctx context.Context, src, dest, expected string) error {
+	h, n, err := HashFileContext(ctx, src)
 	if err != nil {
 		return err
 	}
 	if expected != "" && h != expected {
 		return fmt.Errorf("canonical source conflict: %s", src)
 	}
-	target, size, err := HashFile(dest)
+	target, size, err := HashFileContext(ctx, dest)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

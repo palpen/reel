@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,7 +18,9 @@ import (
 )
 
 // RunBackup implements `reel backup` (laptop → HD).
-func RunBackup(args []string) error {
+func RunBackup(args []string) error { return runBackup(context.Background(), args) }
+
+func runBackup(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -57,6 +60,7 @@ func RunBackup(args []string) error {
 	}
 
 	hdDir := hdManaged(cfg)
+	options := transfer.Options{ReceiptDir: cfgDir, DestinationUUID: hdIdentity.UUID, Validate: func() error { return checkVolume(hdIdentity) }}
 
 	// Verify completed archives, then collect files that still need copying.
 	var toBackup []*state.Row
@@ -64,14 +68,14 @@ func RunBackup(args []string) error {
 		if cfg.ShouldTransfer(r.Ext) && r.LaptopPath != "" {
 			if err := volume.Contains(cfg.LaptopDir, r.LaptopPath); err != nil {
 				if errors.Is(err, os.ErrNotExist) {
-					if err := validateBackupWithoutSource(cfg, hdIdentity, r); err != nil {
+					if err := validateBackupWithoutSource(ctx, cfg, hdIdentity, r); err != nil {
 						return fmt.Errorf("laptop copy unavailable at %s: %w", r.LaptopPath, err)
 					}
 					continue
 				}
 				return err
 			}
-			ok, err := validatedBackup(cfg, hdIdentity, r.LaptopPath, r)
+			ok, err := validatedBackup(ctx, cfg, hdIdentity, r.LaptopPath, r)
 			if err != nil {
 				return err
 			}
@@ -97,7 +101,7 @@ func RunBackup(args []string) error {
 		names[name] = true
 	}
 	for _, r := range toBackup {
-		if err := transfer.Preflight(r.LaptopPath, filepath.Join(hdDir, r.BaseName+"."+r.Ext), r.SHA256); err != nil {
+		if err := transfer.PreflightContext(ctx, r.LaptopPath, filepath.Join(hdDir, r.BaseName+"."+r.Ext), r.SHA256); err != nil {
 			return err
 		}
 	}
@@ -112,17 +116,26 @@ func RunBackup(args []string) error {
 	display.Info("Backing up %d files (%s) to %s", len(toBackup), display.Bytes(totalBytes), hdDir)
 
 	var backed, failed int
+	var interrupted error
 	aborted := false
 	remaining := 0
 	for i, r := range toBackup {
+		if ctx.Err() != nil {
+			interrupted = ctx.Err()
+			break
+		}
 		filename := r.BaseName + "." + r.Ext
 		display.Progress("[%d/%d] %s", i+1, len(toBackup), filename)
 
 		if err := checkVolume(hdIdentity); err != nil {
 			return err
 		}
-		result, err := transfer.CopyChecked(r.LaptopPath, hdDir, filename, r.RecordedAt, r.SHA256, func() error { return checkVolume(hdIdentity) })
+		result, err := options.Copy(ctx, r.LaptopPath, hdDir, filename, r.RecordedAt, r.SHA256)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				interrupted = err
+				break
+			}
 			if abort := handleTransferError(err, filename, filepath.Dir(r.LaptopPath), hdDir); abort {
 				failed++
 				aborted = true
@@ -143,11 +156,20 @@ func RunBackup(args []string) error {
 			return fmt.Errorf("stopped: %d committed, 1 published without state, %d not attempted; save %s: %w", backed, len(toBackup)-i-1, filename, err)
 		}
 		backed++
+		if err := result.Commit(); err != nil {
+			display.Warn("Verified %s; could not retire transfer records: %v", filename, err)
+		}
 	}
 	display.ClearProgress()
-
-	if e := mirrorStateToHD(cfg, st); e != nil {
-		return e
+	mirrorErr := mirrorStateToHD(cfg, st)
+	if interrupted == nil && !aborted {
+		interrupted = ctx.Err()
+	}
+	if interrupted != nil {
+		return errors.Join(fmt.Errorf("%w; %d backed up, %d remaining", interrupted, backed, len(toBackup)-backed), mirrorErr)
+	}
+	if mirrorErr != nil {
+		return mirrorErr
 	}
 
 	if aborted {

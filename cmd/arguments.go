@@ -24,7 +24,11 @@ func validateArguments(args []string) error {
 		fs.String("type", "", "")
 	case "status":
 		fs.Bool("json", false, "")
-	case "import", "backup", "direct_backup", "config":
+	case "import", "backup", "config":
+	case "direct_backup":
+		fs.Bool("resume", false, "")
+	case "cleanup":
+		fs.Bool("apply", false, "")
 	case "--help", "-help", "help", "--version", "-version":
 		if len(args) != 1 {
 			return fmt.Errorf("unexpected arguments")
